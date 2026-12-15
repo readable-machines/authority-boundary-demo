@@ -1,0 +1,4 @@
+.vps/
+__pycache__/
+*.pyc
+/tmp/
