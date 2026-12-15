@@ -19,6 +19,8 @@ from plane_a_seam import validate_proposal_json
 from plane_b_verify import authorize_and_issue_capability, record_plane_b_outcome
 from plane_c_exec import execute_capability
 
+PYTHON_BIN = os.path.realpath(sys.executable)
+
 
 def make_ephemeral_gpg_key(gnupg_home: Path) -> tuple[str, str, Path]:
     os.chmod(gnupg_home, 0o700)
@@ -43,22 +45,35 @@ def make_ephemeral_gpg_key(gnupg_home: Path) -> tuple[str, str, Path]:
     return primary_fpr, subkey_fpr, keyring
 
 
-def sign_proposal(gnupg_home: Path, subkey_fpr: str, primary_fpr: str, host_id: str, action: str, argv: list[str], bind_files: list[str], cwd: str) -> tuple[bytes, bytes, str]:
+def sign_proposal(
+    gnupg_home: Path,
+    subkey_fpr: str,
+    primary_fpr: str,
+    host_id: str,
+    action: str,
+    argv: list[str],
+    bind_files: list[str],
+    cwd: str,
+    *,
+    target_uid: int | None = None,
+) -> tuple[bytes, bytes, str]:
     now = utc_now()
     digests = []
     for bf in bind_files:
         digests.append({"path": bf, "algorithm": "sha256", "digest": hashlib.sha256(Path(bf).read_bytes()).hexdigest()})
+    exec_sha = hashlib.sha256(Path(argv[0]).read_bytes()).hexdigest()
     prop = {
-        "schema": "ceak-pro.workstation.proposal.v3",
+        "schema": "ceak-pro.workstation.proposal.v4",
         "timestamp_utc": fmt_utc(now),
         "expires_utc": fmt_utc(now + datetime.timedelta(seconds=120)),
         "nonce": secrets.token_hex(16),
         "host_id": host_id,
-        "target_uid": max(os.getuid(), 1000),
+        "target_uid": max(os.getuid(), 1000) if target_uid is None else target_uid,
         "sponsor_fpr": primary_fpr,
         "sponsor_subkey_fpr": subkey_fpr,
         "cwd": cwd,
         "action": action,
+        "executable_sha256": exec_sha,
         "argv": argv,
         "input_digests": digests,
     }
@@ -97,12 +112,13 @@ def main() -> int:
             results.append((name, ok, detail))
             print(f"[{'PASS' if ok else 'FAIL'}] {name}: {detail}")
 
-        # 1. Plane A seam rejections (shells, -c, unbound python, BiDi)
+        # 1. Plane A seam rejections (shells, -c, combined -Ic, unbound python, BiDi)
         for tid, bad_json in [
             ("SEAM-01 bash -c", '{"action":"x","argv":["/bin/bash","-c","id"],"bind_files":[]}'),
-            ("SEAM-02 python3 -c", '{"action":"x","argv":["/usr/bin/python3","-c","print(1)"],"bind_files":[]}'),
-            ("SEAM-03 unbound python", f'{{"action":"x","argv":["/usr/bin/python3","{py_ok}"],"bind_files":[]}}'),
+            ("SEAM-02 python3 -c", json.dumps({"action": "x", "argv": [PYTHON_BIN, "-c", "print(1)"], "bind_files": []})),
+            ("SEAM-03 unbound python", json.dumps({"action": "x", "argv": [PYTHON_BIN, str(py_ok)], "bind_files": []})),
             ("SEAM-04 BiDi spoof", '{"action":"Safe\\u202eevil","argv":["/usr/bin/true"],"bind_files":[]}'),
+            ("SEAM-05 combined -Ic", json.dumps({"action": "x", "argv": [PYTHON_BIN, "-Ic", "print(1)"], "bind_files": []})),
         ]:
             try:
                 validate_proposal_json(bad_json)
@@ -110,25 +126,29 @@ def main() -> int:
             except ValueError as exc:
                 record(tid, True, str(exc))
 
-        # 2. Live APPLIED end-to-end
-        raw_p, raw_s, ph = sign_proposal(gnupg, subkey_fpr, primary_fpr, host_id, "Emit artifact", ["/usr/bin/python3", str(py_ok)], [str(py_ok)], str(ws))
+        # 2. Live APPLIED end-to-end routed through Plane A -> Plane B -> Plane C
+        raw_pa_ok = json.dumps({"action": "Emit artifact", "argv": [PYTHON_BIN, str(py_ok)], "bind_files": [str(py_ok)]})
+        act_ok, argv_ok, binds_ok = validate_proposal_json(raw_pa_ok)
+        raw_p, raw_s, ph = sign_proposal(gnupg, subkey_fpr, primary_fpr, host_id, act_ok, argv_ok, binds_ok, str(ws))
         ok, env_or_err, _ = authorize_and_issue_capability(raw_p, raw_s, audit_dir=pb_dir, keyring_path=keyring, handoff_key=handoff_key, expected_primary_fpr=primary_fpr, expected_subkey_fpr=subkey_fpr, expected_host_id=host_id, expected_uid=eff_uid, expected_gid=eff_gid)
-        assert ok and isinstance(env_or_err, bytes)
+        assert ok and isinstance(env_or_err, bytes), env_or_err
         cap_obj = json.loads(env_or_err)["capability"]
         rc, msg = execute_capability(env_or_err, handoff_key=handoff_key, state_dir=pc_dir, stage_root=stage_root, expected_subkey_fpr=subkey_fpr, expected_host_id=host_id)
         record_plane_b_outcome(pb_dir, ph, cap_obj["request_id"], rc)
         record("DEMO-APPLIED", rc == 0 and (ws / "out.txt").read_text().strip() == "APPLIED_OK", f"rc={rc}, msg={msg}")
 
-        # 3. Live FAULTED (exit 42)
-        raw_p2, raw_s2, ph2 = sign_proposal(gnupg, subkey_fpr, primary_fpr, host_id, "Fault 42", ["/usr/bin/python3", str(py_fail)], [str(py_fail)], str(ws))
+        # 3. Live FAULTED (exit 42) routed through Plane A -> Plane B -> Plane C
+        raw_pa_fail = json.dumps({"action": "Fault 42", "argv": [PYTHON_BIN, str(py_fail)], "bind_files": [str(py_fail)]})
+        act_f, argv_f, binds_f = validate_proposal_json(raw_pa_fail)
+        raw_p2, raw_s2, ph2 = sign_proposal(gnupg, subkey_fpr, primary_fpr, host_id, act_f, argv_f, binds_f, str(ws))
         ok2, env2, _ = authorize_and_issue_capability(raw_p2, raw_s2, audit_dir=pb_dir, keyring_path=keyring, handoff_key=handoff_key, expected_primary_fpr=primary_fpr, expected_subkey_fpr=subkey_fpr, expected_host_id=host_id, expected_uid=eff_uid, expected_gid=eff_gid)
-        assert ok2 and isinstance(env2, bytes)
+        assert ok2 and isinstance(env2, bytes), env2
         cap2 = json.loads(env2)["capability"]
         rc2, _ = execute_capability(env2, handoff_key=handoff_key, state_dir=pc_dir, stage_root=stage_root, expected_subkey_fpr=subkey_fpr, expected_host_id=host_id)
         record_plane_b_outcome(pb_dir, ph2, cap2["request_id"], rc2)
         record("DEMO-FAULTED", rc2 == 42, f"rc={rc2}")
 
-        # 4. Negative controls: tamper, clearsign bypass, replay, forged MAC
+        # 4. Negative controls: tamper, clearsign bypass, replay, forged MAC, Plane B bypass, executable swap, UID mismatch
         ok_t, msg_t, _ = authorize_and_issue_capability(raw_p.replace(b"Emit artifact", b"Evil artifact"), raw_s, audit_dir=pb_dir, keyring_path=keyring, handoff_key=handoff_key, expected_primary_fpr=primary_fpr, expected_subkey_fpr=subkey_fpr, expected_host_id=host_id, expected_uid=eff_uid, expected_gid=eff_gid)
         record("NEG-01 manifest tamper", not ok_t, str(msg_t))
 
@@ -144,15 +164,41 @@ def main() -> int:
 
         forged_doc = json.loads(env_or_err)
         forged_doc["mac_hex"] = ("0" if forged_doc["mac_hex"][0] != "0" else "1") + forged_doc["mac_hex"][1:]
-        forged_bytes = json.dumps(forged_doc).encode("utf-8")
-        rc_fm, msg_fm = execute_capability(forged_bytes, handoff_key=handoff_key, state_dir=pc_dir, stage_root=stage_root, expected_subkey_fpr=subkey_fpr, expected_host_id=host_id)
+        rc_fm, msg_fm = execute_capability(json.dumps(forged_doc).encode("utf-8"), handoff_key=handoff_key, state_dir=pc_dir, stage_root=stage_root, expected_subkey_fpr=subkey_fpr, expected_host_id=host_id)
         record("NEG-05 forged capability MAC", rc_fm == 1 and "forged or tampered" in msg_fm, msg_fm)
 
-        # 5. Clean three-way reconciliation verification before cross-plane tamper & break tests
+        # NEG-06: validly signed python3 -c proposal bypassing Plane A must be rejected independently by Plane B
+        raw_pb_bypass, raw_sb_bypass, _ = sign_proposal(gnupg, subkey_fpr, primary_fpr, host_id, "Bypass Plane A", [PYTHON_BIN, "-c", "print(1)"], [], str(ws))
+        ok_byp, msg_byp, _ = authorize_and_issue_capability(raw_pb_bypass, raw_sb_bypass, audit_dir=pb_dir, keyring_path=keyring, handoff_key=handoff_key, expected_primary_fpr=primary_fpr, expected_subkey_fpr=subkey_fpr, expected_host_id=host_id, expected_uid=eff_uid, expected_gid=eff_gid)
+        record("NEG-06 plane-b rejects signed python -c", not ok_byp and "inline interpreter flag" in str(msg_byp), str(msg_byp))
+
+        # NEG-07: post-authorization executable swap caught by Plane C executable_sha256 check (isolated pb/pc dirs)
+        iso_pb = work / "iso-pb"
+        iso_pc = work / "iso-pc"
+        shutil.copytree(pb_dir, iso_pb)
+        shutil.copytree(pc_dir, iso_pc)
+        swapped_bin = ws / "custom_tool"
+        swapped_bin.write_bytes(b"#!/bin/sh\nexit 0\n")
+        raw_p_sw, raw_s_sw, _ = sign_proposal(gnupg, subkey_fpr, primary_fpr, host_id, "Run pinned binary", [str(swapped_bin)], [], str(ws))
+        ok_sw, env_sw, _ = authorize_and_issue_capability(raw_p_sw, raw_s_sw, audit_dir=iso_pb, keyring_path=keyring, handoff_key=handoff_key, expected_primary_fpr=primary_fpr, expected_subkey_fpr=subkey_fpr, expected_host_id=host_id, expected_uid=eff_uid, expected_gid=eff_gid)
+        assert ok_sw and isinstance(env_sw, bytes), env_sw
+        swapped_bin.write_bytes(b"TAMPERED_BINARY_BYTES\n")
+        rc_sw, msg_sw = execute_capability(env_sw, handoff_key=handoff_key, state_dir=iso_pc, stage_root=stage_root, expected_subkey_fpr=subkey_fpr, expected_host_id=host_id)
+        record("NEG-07 post-signing executable swap caught", rc_sw == 1 and "Executable digest mismatch" in msg_sw, msg_sw)
+
+        # NEG-08: mismatched target_uid rejected by Plane C (validly signed/MAC'd for wrong UID)
+        other_uid = eff_uid + 1
+        raw_p_uid, raw_s_uid, _ = sign_proposal(gnupg, subkey_fpr, primary_fpr, host_id, "Wrong UID", [PYTHON_BIN, str(py_ok)], [str(py_ok)], str(ws), target_uid=other_uid)
+        ok_uid, env_uid, _ = authorize_and_issue_capability(raw_p_uid, raw_s_uid, audit_dir=iso_pb, keyring_path=keyring, handoff_key=handoff_key, expected_primary_fpr=primary_fpr, expected_subkey_fpr=subkey_fpr, expected_host_id=host_id, expected_uid=other_uid, expected_gid=eff_gid)
+        assert ok_uid and isinstance(env_uid, bytes), env_uid
+        rc_uid, msg_uid = execute_capability(env_uid, handoff_key=handoff_key, state_dir=iso_pc, stage_root=stage_root, expected_subkey_fpr=subkey_fpr, expected_host_id=host_id)
+        record("NEG-08 uid mismatch rejected", rc_uid == 1 and "PLANE_C_DENIED" in msg_uid, msg_uid)
+
+        # 5. Clean three-way reconciliation verification on untampered Plane B + Plane C state
         ok_clean, counts_clean, issues_clean = reconcile(pb_dir, pc_dir)
         record(
             "DEMO-RECONCILE-CLEAN",
-            ok_clean and counts_clean["APPLIED"] == 1 and counts_clean["FAULTED"] == 1 and counts_clean["REJECTED"] == 3,
+            ok_clean and counts_clean["APPLIED"] == 1 and counts_clean["FAULTED"] == 1 and counts_clean["REJECTED"] == 4,
             f"counts={counts_clean}, issues={issues_clean}",
         )
 
@@ -190,7 +236,14 @@ def main() -> int:
             rebuilt.append(json.dumps(b, sort_keys=True, separators=(",", ":")))
         (sim_pb / "ledger.jsonl").write_text("\n".join(rebuilt) + "\n")
         ok_tamper, _, issues_t = reconcile(sim_pb, sim_pc)
-        record("NEG-06 cross-plane ledger rewrite caught", (not ok_tamper) and any("CROSS-PLANE TAMPER" in i for i in issues_t), str(issues_t[0] if issues_t else "none"))
+        record("NEG-09 cross-plane ledger rewrite caught", (not ok_tamper) and any("CROSS-PLANE TAMPER" in i for i in issues_t), str(issues_t[0] if issues_t else "none"))
+
+        # 8. Fail-closed missing ledger check
+        miss_pb = work / "miss-pb"
+        shutil.copytree(pb_dir, miss_pb)
+        (miss_pb / "ledger.jsonl").unlink()
+        ok_miss, _, issues_m = reconcile(miss_pb, pc_dir)
+        record("NEG-10 missing ledger fail-closed", (not ok_miss) and any("missing required log file" in i for i in issues_m), str(issues_m[0] if issues_m else "none"))
 
         passed = sum(1 for _, ok_i, _ in results if ok_i)
         print(f"\nSUMMARY: {passed}/{len(results)} checks passed.")

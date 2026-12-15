@@ -72,6 +72,30 @@ def read_regular_bounded(path: Path, max_bytes: int) -> tuple[bytes, int]:
         os.close(fd)
 
 
+def open_and_hash_regular(path: Path, max_bytes: int) -> tuple[int, str, int]:
+    fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"not a regular file: {path}")
+        if st.st_size > max_bytes:
+            raise ValueError(f"file exceeds {max_bytes} bytes: {path}")
+        h = hashlib.sha256()
+        total = 0
+        while True:
+            buf = os.read(fd, 65536)
+            if not buf:
+                break
+            total += len(buf)
+            if total > max_bytes:
+                raise ValueError(f"file grew beyond {max_bytes} bytes: {path}")
+            h.update(buf)
+        return fd, h.hexdigest(), stat.S_IMODE(st.st_mode)
+    except Exception:
+        os.close(fd)
+        raise
+
+
 def atomic_create_excl(path: Path, data: bytes, mode: int = 0o600) -> None:
     fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
     try:

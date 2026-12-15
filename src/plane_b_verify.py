@@ -15,28 +15,27 @@ from common import (
     atomic_replace,
     fmt_utc,
     has_unsafe_chars,
+    is_hex,
+    open_and_hash_regular,
     parse_json_no_dups,
     parse_utc,
     utc_now,
     write_all,
 )
+from policy import validate_command_policy
 
-PROP_SCHEMA = "ceak-pro.workstation.proposal.v3"
-HANDOFF_SCHEMA = "ceak-pro.workstation.handoff.v1"
-MAC_DOMAIN = b"ceak-pro.handoff.v1\x00"
+PROP_SCHEMA = "ceak-pro.workstation.proposal.v4"
+HANDOFF_SCHEMA = "ceak-pro.workstation.handoff.v2"
+MAC_DOMAIN = b"ceak-pro.handoff.v2\x00"
 ALLOWED_PROP_KEYS = frozenset({
     "schema", "timestamp_utc", "expires_utc", "nonce", "host_id",
     "target_uid", "sponsor_fpr", "sponsor_subkey_fpr", "cwd",
-    "action", "argv", "input_digests",
+    "action", "executable_sha256", "argv", "input_digests",
 })
 DENY_STATUS = frozenset({"REVKEYSIG", "EXPKEYSIG", "EXPSIG", "BADSIG", "ERRSIG", "NODATA", "UNEXPECTED"})
-DENIED_BINARIES = frozenset({
-    "sh", "bash", "dash", "zsh", "fish", "ksh", "csh", "tcsh", "ash", "busybox",
-    "env", "xargs", "nohup", "setsid", "stdbuf", "timeout", "script",
-    "sudo", "su", "pkexec", "doas", "eval", "exec",
-})
 MAX_FUTURE_SKEW = 30
 CAP_TTL_SECONDS = 30
+MAX_EXEC_BYTES = 128 * 1024 * 1024
 
 
 def verify_detached_signature(
@@ -173,30 +172,35 @@ def authorize_and_issue_capability(
         argv = doc["argv"]
         cwd = doc["cwd"]
         action = doc["action"]
+        exec_sha = doc["executable_sha256"]
         input_digests = doc["input_digests"]
         if not isinstance(argv, list) or not argv or not all(isinstance(x, str) and x and not has_unsafe_chars(x) for x in argv):
             raise ValueError("invalid argv")
-        if not os.path.isabs(argv[0]):
-            raise ValueError("argv[0] must be absolute")
-        base = os.path.basename(argv[0])
-        real_base = os.path.basename(os.path.realpath(argv[0])) if os.path.exists(argv[0]) else base
-        if base in DENIED_BINARIES or real_base in DENIED_BINARIES:
-            raise ValueError(f"shell/wrapper binary forbidden: {argv[0]}")
+        if not is_hex(exec_sha, 64):
+            raise ValueError("invalid executable_sha256")
         if not isinstance(cwd, str) or not os.path.isabs(cwd) or has_unsafe_chars(cwd):
             raise ValueError("invalid cwd")
         if not isinstance(action, str) or not action or has_unsafe_chars(action):
             raise ValueError("invalid action")
         if not isinstance(input_digests, list):
             raise ValueError("invalid input_digests")
+
+        bound_paths: list[str] = []
         for item in input_digests:
             if not isinstance(item, dict) or set(item.keys()) != {"path", "algorithm", "digest"}:
                 raise ValueError("malformed input_digests item")
-            if item["algorithm"] != "sha256" or not os.path.isabs(item["path"]) or len(item["digest"]) != 64:
+            if item["algorithm"] != "sha256" or not os.path.isabs(item["path"]) or not is_hex(item["digest"], 64):
                 raise ValueError("invalid input_digests values")
-            if item["path"] not in argv[1:]:
-                raise ValueError("bound file path does not match any argv argument")
+            bound_paths.append(item["path"])
+
+        validate_command_policy(argv, bound_paths)
+
+        exec_fd, actual_exec_sha, _ = open_and_hash_regular(Path(argv[0]), MAX_EXEC_BYTES)
+        os.close(exec_fd)
+        if actual_exec_sha != exec_sha:
+            raise ValueError("executable_sha256 mismatch at Plane B")
     except Exception as exc:
-        append_rejection(audit_dir, f"schema validation failed: {exc}", prop_hash)
+        append_rejection(audit_dir, f"policy/schema validation failed: {exc}", prop_hash)
         return False, f"DENIED: Invalid manifest ({exc}).", None
 
     lock_file = audit_dir / "seen" / f"{prop_hash}.lock"
@@ -227,6 +231,7 @@ def authorize_and_issue_capability(
         "approval_sig_sha256": sig_hash,
         "target_uid": target_uid,
         "executable": doc["argv"][0],
+        "executable_sha256": exec_sha,
     })
 
     cap_now = utc_now()
@@ -240,6 +245,7 @@ def authorize_and_issue_capability(
         "approval_sig_sha256": sig_hash,
         "plane_b_ledger_tip": ledger_tip,
         "executable": doc["argv"][0],
+        "executable_sha256": exec_sha,
         "argv": doc["argv"],
         "argv_sha256": argv_sha,
         "cwd": doc["cwd"],
@@ -260,7 +266,7 @@ def authorize_and_issue_capability(
 def record_plane_b_outcome(audit_dir: Path, prop_hash: str, request_id: str, rc: int) -> None:
     disp_file = audit_dir / "dispositions" / f"{prop_hash}.disposition.txt"
     prior = disp_file.read_text(encoding="utf-8")
-    disposition = "APPLIED" if rc == 0 else ("INDETERMINATE" if rc >= 128 else "FAULTED")
+    disposition = "APPLIED" if rc == 0 else ("INDETERMINATE" if (rc < 0 or rc >= 128) else "FAULTED")
     atomic_replace(
         disp_file,
         (prior + f"Disposition: {disposition}\nExit-Code: {rc}\nCompleted-UTC: {fmt_utc(utc_now())}\n").encode("utf-8"),
