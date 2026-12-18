@@ -1,7 +1,7 @@
 ---
 title: Security Boundaries & Non-Claims
-version: 0.2.0
-last_updated: 2026-12-15
+version: 0.2.1
+last_updated: 2026-12-18
 owner: readable-machines
 status: active
 ---

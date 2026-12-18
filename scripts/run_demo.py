@@ -1,6 +1,8 @@
 #!/usr/bin/python3 -I
 import datetime
 import hashlib
+import hmac
+import hmac
 import json
 import os
 import secrets
@@ -17,7 +19,7 @@ from audit_check import reconcile
 from common import fmt_utc, utc_now
 from plane_a_seam import validate_proposal_json
 from plane_b_verify import authorize_and_issue_capability, record_plane_b_outcome
-from plane_c_exec import execute_capability
+from plane_c_exec import MAC_DOMAIN, execute_capability
 
 PYTHON_BIN = os.path.realpath(sys.executable)
 
@@ -119,6 +121,8 @@ def main() -> int:
             ("SEAM-03 unbound python", json.dumps({"action": "x", "argv": [PYTHON_BIN, str(py_ok)], "bind_files": []})),
             ("SEAM-04 BiDi spoof", '{"action":"Safe\\u202eevil","argv":["/usr/bin/true"],"bind_files":[]}'),
             ("SEAM-05 combined -Ic", json.dumps({"action": "x", "argv": [PYTHON_BIN, "-Ic", "print(1)"], "bind_files": []})),
+            ("SEAM-06 module -m", json.dumps({"action": "x", "argv": [PYTHON_BIN, "-m", "http.server", str(py_ok)], "bind_files": [str(py_ok)]})),
+            ("SEAM-06 module -m", json.dumps({"action": "x", "argv": [PYTHON_BIN, "-m", "http.server", str(py_ok)], "bind_files": [str(py_ok)]})),
         ]:
             try:
                 validate_proposal_json(bad_json)
@@ -244,6 +248,64 @@ def main() -> int:
         (miss_pb / "ledger.jsonl").unlink()
         ok_miss, _, issues_m = reconcile(miss_pb, pc_dir)
         record("NEG-10 missing ledger fail-closed", (not ok_miss) and any("missing required log file" in i for i in issues_m), str(issues_m[0] if issues_m else "none"))
+
+        # NEG-11: Plane C independently enforces policy even on a MAC-valid capability carrying python -c
+        now_d = utc_now()
+        bad_argv = [PYTHON_BIN, "-c", "print(1)"]
+        direct_cap = {
+            "schema": "ceak-pro.workstation.handoff.v2",
+            "state": "EXECUTION_AUTHORIZED",
+            "request_id": secrets.token_hex(16),
+            "proposal_sha256": "a" * 64,
+            "approval_subkey_fpr": subkey_fpr,
+            "approval_sig_sha256": "b" * 64,
+            "plane_b_ledger_tip": "c" * 64,
+            "executable": PYTHON_BIN,
+            "executable_sha256": hashlib.sha256(Path(PYTHON_BIN).read_bytes()).hexdigest(),
+            "argv": bad_argv,
+            "argv_sha256": hashlib.sha256(json.dumps(bad_argv, separators=(",", ":")).encode("utf-8")).hexdigest(),
+            "cwd": str(ws),
+            "input_digests": [],
+            "target_uid": eff_uid,
+            "target_gid": eff_gid,
+            "host_id": host_id,
+            "nonce": secrets.token_hex(16),
+            "issued_utc": fmt_utc(now_d),
+            "expires_utc": fmt_utc(now_d + datetime.timedelta(seconds=20)),
+        }
+        direct_mac = hmac.new(handoff_key, MAC_DOMAIN + json.dumps(direct_cap, sort_keys=True, separators=(",", ":")).encode("utf-8"), hashlib.sha256).hexdigest()
+        direct_env = json.dumps({"capability": direct_cap, "mac_hex": direct_mac}, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        rc_dc, msg_dc = execute_capability(direct_env, handoff_key=handoff_key, state_dir=iso_pc, stage_root=stage_root, expected_subkey_fpr=subkey_fpr, expected_host_id=host_id)
+        record("NEG-11 plane-c independently blocks python -c capability", rc_dc == 1 and "inline interpreter flag forbidden" in msg_dc, msg_dc)
+
+        # NEG-11: Plane C independently enforces policy even on a MAC-valid capability carrying python -c
+        now_d = utc_now()
+        bad_argv = [PYTHON_BIN, "-c", "print(1)"]
+        direct_cap = {
+            "schema": "ceak-pro.workstation.handoff.v2",
+            "state": "EXECUTION_AUTHORIZED",
+            "request_id": secrets.token_hex(16),
+            "proposal_sha256": "a" * 64,
+            "approval_subkey_fpr": subkey_fpr,
+            "approval_sig_sha256": "b" * 64,
+            "plane_b_ledger_tip": "c" * 64,
+            "executable": PYTHON_BIN,
+            "executable_sha256": hashlib.sha256(Path(PYTHON_BIN).read_bytes()).hexdigest(),
+            "argv": bad_argv,
+            "argv_sha256": hashlib.sha256(json.dumps(bad_argv, separators=(",", ":")).encode("utf-8")).hexdigest(),
+            "cwd": str(ws),
+            "input_digests": [],
+            "target_uid": eff_uid,
+            "target_gid": eff_gid,
+            "host_id": host_id,
+            "nonce": secrets.token_hex(16),
+            "issued_utc": fmt_utc(now_d),
+            "expires_utc": fmt_utc(now_d + datetime.timedelta(seconds=20)),
+        }
+        direct_mac = hmac.new(handoff_key, MAC_DOMAIN + json.dumps(direct_cap, sort_keys=True, separators=(",", ":")).encode("utf-8"), hashlib.sha256).hexdigest()
+        direct_env = json.dumps({"capability": direct_cap, "mac_hex": direct_mac}, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        rc_dc, msg_dc = execute_capability(direct_env, handoff_key=handoff_key, state_dir=iso_pc, stage_root=stage_root, expected_subkey_fpr=subkey_fpr, expected_host_id=host_id)
+        record("NEG-11 plane-c independently blocks python -c capability", rc_dc == 1 and "inline interpreter flag forbidden" in msg_dc, msg_dc)
 
         passed = sum(1 for _, ok_i, _ in results if ok_i)
         print(f"\nSUMMARY: {passed}/{len(results)} checks passed.")

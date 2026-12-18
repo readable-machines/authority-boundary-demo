@@ -146,7 +146,11 @@ def execute_capability(
                     return 1, f"PLANE_C_DENIED: Bound file modified ({orig_path})."
                 staged_file = stage_dir / f"{idx}_{orig_path.name}"
                 atomic_create_excl(staged_file, data, mode=(0o500 if (mode & 0o111) else 0o400))
+                if privileged_drop:
+                    os.chown(staged_file, target_uid, target_gid)
                 path_map[str(orig_path)] = str(staged_file)
+            if privileged_drop:
+                os.chown(stage_dir, target_uid, target_gid)
             os.chmod(stage_dir, 0o500)
             exec_argv = [path_map.get(a, a) for a in argv]
 

@@ -10,7 +10,7 @@ DENIED_BINARIES = frozenset({
 INTERPRETER_PREFIXES = (
     "python", "perl", "ruby", "node", "nodejs", "awk", "gawk", "mawk", "nawk", "lua", "php",
 )
-INLINE_EXEC_FLAGS = frozenset({"-c", "-e", "-E", "--eval", "-r", "--command", "-"})
+INLINE_EXEC_FLAGS = frozenset({"-c", "-e", "-E", "-m", "--eval", "-r", "--command", "-"})
 
 
 def validate_command_policy(argv: list[str], bound_paths: list[str]) -> None:
@@ -27,8 +27,8 @@ def validate_command_policy(argv: list[str], bound_paths: list[str]) -> None:
         for arg in argv[1:]:
             if (
                 arg in INLINE_EXEC_FLAGS
-                or arg.startswith(("-c", "-e", "--eval=", "--command="))
-                or re.match(r"^-[A-Za-z]*[ceE]", arg)
+                or arg.startswith(("-c", "-e", "-m", "--eval=", "--command="))
+                or re.match(r"^-[A-Za-z]*[ceEm]", arg)
             ):
                 raise ValueError(f"inline interpreter flag forbidden by policy: {arg}")
         if not bound_paths:

@@ -1,7 +1,7 @@
 ---
 title: authority-boundary-demo
-version: 0.2.0
-last_updated: 2026-12-15
+version: 0.2.1
+last_updated: 2026-12-18
 owner: readable-machines
 status: active
 ---
@@ -12,8 +12,8 @@ status: active
 > *Computation is not authority, and authority is not consequence.*
 > *Unknown is not permission.*
 
-A self-contained, offline reference demonstration of three separated authority
-planes and cross-plane tamper detection:
+An offline reference demonstration of three separated authority planes,
+capability-constrained execution, and cross-plane tamper detection:
 
 | Plane | Role | Authority |
 | :--- | :--- | :--- |
@@ -22,26 +22,24 @@ planes and cross-plane tamper detection:
 | **Plane C** (`src/plane_c_exec.py`) | Constant-time MAC verification, independent `policy.py` check, TTL validation, `argv_sha256` + `executable_sha256` fd-pinned `/proc/self/fd/<fd>` execution, UID/GID drop (when root) or caller UID/GID match validation (when non-root demo), `--bind-file` re-hashing + read-only `0500` staging, single-use `seen-tokens/*.lock`, and hash-chained `checkpoints.jsonl` anchoring `plane_b_ledger_tip` | **Bounded Capability Execution** |
 | **Reconciler** (`src/audit_check.py`) | Fail-closed three-way verification of `ledger.jsonl`, `checkpoints.jsonl`, `rejections.jsonl`, `seen/`, `dispositions/`, and `seen-tokens/` | **Audit Verification** |
 
-## Quick Start (Zero External Dependencies)
+## Documentation
 
-Requires Python 3.10+ and `/usr/bin/gpg` + `/usr/bin/gpgv`:
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Plane separation, independent shared `src/policy.py`, descriptor-bound execution, and cross-plane hash anchoring.
+- [`docs/SECURITY-BOUNDARIES.md`](docs/SECURITY-BOUNDARIES.md) — Explicit matrix of implemented, deployment-dependent, and out-of-scope controls + non-claims.
+- [`docs/VERIFICATION-AND-LIMITS.md`](docs/VERIFICATION-AND-LIMITS.md) — Guide to all 21 checks in `scripts/run_demo.py` and the purposeful-break control.
+- [`docs/READING-THE-ASSESSMENT.md`](docs/READING-THE-ASSESSMENT.md) — Interpreting `vps-assess --profile boundary` over this repository.
+
+## Quick Start
+
+Requires Python 3.10+ and `/usr/bin/gpg` + `/usr/bin/gpgv` (or Podman/Docker):
 
 ```bash
+# Run directly in an ephemeral temp sandbox:
 python3 scripts/run_demo.py
+
+# Or run inside an isolated --network=none --read-only container:
+podman build -t authority-boundary-demo:pinned .
+podman run --rm --pull=never --network=none --read-only --cap-drop=ALL \
+  --security-opt=no-new-privileges --tmpfs /tmp:rw,nosuid,nodev,size=128M \
+  authority-boundary-demo:pinned
 ```
-
-The runner creates a disposable temp directory with an ephemeral Ed25519 demo
-signing key, routes positive proposals through `Plane A -> Plane B -> Plane C`
-(`APPLIED` and `FAULTED`), exercises `REJECTED` controls, verifies clean
-three-way reconciliation, runs 10 adversarial negative tests (including
-Plane-A bypass attempts, executable swap, UID mismatch, cross-plane ledger
-rewrites, and fail-closed missing logs), and executes a **purposeful-break
-control** proving the verifier fails `Red` when the MAC check is disabled.
-
-## Security Boundaries & Explicit Non-Claims
-
-See [`docs/SECURITY-BOUNDARIES.md`](docs/SECURITY-BOUNDARIES.md) for the exact
-separation between **Implemented & Tested Controls**, **Deployment-Dependent
-Controls** (multi-UID OS privilege separation), and **Out-of-Scope / Explicit
-Non-Claims** (network/filesystem confinement, `cwd` jailing, asymmetric
-capability signing, host kernel or signing-key compromise).
