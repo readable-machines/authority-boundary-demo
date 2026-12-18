@@ -1,9 +1,10 @@
 FROM docker.io/library/ubuntu@sha256:59ece4bf6b7ecc5850550e13c2703fd252715fa4b0108bddb402651f68274c4c
 
-ENV DEBIAN_FRONTEND=noninteractive
+ENV DEBIAN_FRONTEND=noninteractive \
+    HOME=/tmp
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      python3 gpg gpgv && \
+      python3 gpg gpg-agent gpgv && \
     rm -rf /var/lib/apt/lists/* && \
     useradd --system --uid 10001 --no-create-home --shell /usr/sbin/nologin demo
 

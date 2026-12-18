@@ -32,8 +32,8 @@ status: active
 
 Plane B and Plane C never assume an incoming payload passed through Plane A.
 All three planes independently invoke `validate_command_policy`, blocking shells,
-wrapper binaries, inline interpreter flags (`-c`, `-e`, `-Ic`, `-m`), and
-unbound interpreter invocations (`NEG-06`, `NEG-11`).
+wrapper binaries, inline/module interpreter flags (`-c`, `-e`, `-Ic`, `-m`),
+and unbound interpreter invocations (`NEG-06`, `NEG-11`).
 
 ## 3. Executable & Input Descriptor Binding
 
